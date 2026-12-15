@@ -27,6 +27,7 @@ import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -293,6 +294,84 @@ public class TestFormAuthenticator extends TomcatBaseTest {
         String newSessionId = client.getSessionId();
 
         assertTrue(!originalSessionId.equals(newSessionId));
+        client.reset();
+    }
+
+
+    /*
+     * CVE-2019-17563. The session ID must change as soon as the credentials
+     * are accepted so an attacker who knows (or fixated) the session ID used
+     * to submit the login form cannot replay the redirect to the original
+     * request and pick up the victim's authentication.
+     */
+    @Test
+    public void testSessionIdChangedOnLoginSubmission() throws Exception {
+        client = new FormAuthClient(CLIENT_USE_COOKIES, CLIENT_USE_HTTP_11,
+                SERVER_USE_COOKIES, SERVER_CHANGE_SESSID);
+
+        // First request for protected resource gets the login page
+        client.doResourceRequest("GET", false, null, null);
+        assertTrue(client.isResponse200());
+        assertTrue(client.isResponseBodyOK());
+        String loginUri = client.extractBodyUri(
+                FormAuthClient.LOGIN_PARAM_TAG,
+                FormAuthClient.LOGIN_RESOURCE);
+        String loginSessionId = client.getSessionId();
+        assertNotNull(loginSessionId);
+        client.reset();
+
+        // Second request replies to the login challenge
+        client.doLoginRequest(loginUri);
+        assertTrue("login failed " + client.getResponseLine(),
+                client.isResponse303());
+        assertTrue(client.isResponseBodyOK());
+        String redirectUri = client.getRedirectUri();
+        String authenticatedSessionId = client.getSessionId();
+        client.reset();
+
+        // The session ID must have been changed by the login submission
+        assertNotNull(authenticatedSessionId);
+        assertFalse("Session ID not changed on successful login",
+                loginSessionId.equals(authenticatedSessionId));
+
+        // Attacker replays the redirect with the pre-authentication session ID
+        client.setSessionId(loginSessionId);
+        client.doResourceRequest("GET", true, redirectUri, null);
+        assertTrue(client.getResponseLine(), client.isResponse200());
+        assertTrue(client.isResponseBodyOK(FormAuthClient.LOGIN_REQUIRED));
+        client.reset();
+
+        // The victim, using the new session ID, gets the protected resource
+        client.setSessionId(authenticatedSessionId);
+        client.doResourceRequest("GET", true, redirectUri, null);
+        assertTrue(client.getResponseLine(), client.isResponse200());
+        assertTrue(client.isResponseBodyOK(FormAuthClient.LOGIN_SUCCESSFUL));
+        client.reset();
+    }
+
+
+    /*
+     * CVE-2019-17563. A login submission is only accepted for the session the
+     * login page was served to. A session that never received the login page
+     * (and so has no expected session ID recorded) is expired rather than
+     * authenticated.
+     */
+    @Test
+    public void testLoginRejectedForSessionWithoutLoginPage() throws Exception {
+        client = new FormAuthClient(CLIENT_USE_COOKIES, CLIENT_USE_HTTP_11,
+                SERVER_USE_COOKIES, SERVER_CHANGE_SESSID);
+
+        // Obtain a session from an unprotected resource
+        client.doResourceRequest("GET", true,
+                "/examples/servlets/servlet/SessionExample", null);
+        assertTrue(client.getResponseLine(), client.isResponse200());
+        String sessionId = client.getSessionId();
+        assertNotNull(sessionId);
+        client.reset();
+
+        // Submit the login form directly with that session
+        client.doLoginRequest(FormAuthClient.LOGIN_RESOURCE);
+        assertTrue(client.getResponseLine(), client.isResponse408());
         client.reset();
     }
 
